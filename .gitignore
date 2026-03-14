@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+resultado.json
+model.safetensors
+.conda/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+dist/
+build/
