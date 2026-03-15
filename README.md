@@ -114,7 +114,7 @@ python atpve_extractor.py --pdf_atpv /caminho/para/ATPVE.pdf --device cuda --ver
 - `--dpi`: resolucao usada para renderizar o PDF. Padrao: `200`.
 - `--max-new-tokens`: limite de tokens da resposta do modelo. Padrao: `2048`.
 - `--device`: `auto`, `cpu` ou `cuda`. Padrao: `auto`.
-- `--verbose`: envia logs detalhados para `stderr`, mantendo o JSON limpo em `stdout`.
+- `--verbose`: envia logs detalhados para `stderr`, mantendo o JSON limpo em `stdout`, incluindo o tempo total ate concluir a tarefa e gerar o JSON final.
 
 Exemplo mais completo:
 
@@ -150,9 +150,11 @@ resultado = extract_atpve_from_pdf("/caminho/para/ATPVE.pdf")
 
 - O modelo e carregado localmente a partir desta pasta.
 - Nao e necessario informar `--model-path` no bundle padrao.
+- Para PDFs digitais com camada de texto, o script tenta primeiro a extracao direta do proprio PDF, o que costuma reduzir o tempo de execucao de dezenas de segundos para uma fracoes de segundo.
 - O script tenta ate 3 vezes quando houver falha de extracao ou validacao.
+- Se a camada de texto nao existir, vier incompleta ou nao gerar um payload confiavel, o fluxo cai automaticamente no OCR com o modelo local.
 - Em `--device auto`, o script usa CUDA se estiver disponivel; caso contrario, cai para CPU.
-- `--verbose` mostra logs de deteccao de GPU/CPU, carga do modelo, renderizacao do PDF, OCR bruto e payload intermediario.
+- `--verbose` mostra logs de deteccao de GPU/CPU, carga do modelo, renderizacao do PDF, OCR bruto, payload intermediario e o tempo total de execucao ate o JSON final.
 - Em maquinas sem GPU, a inferencia pode ficar significativamente mais lenta.
 
 ## Windows

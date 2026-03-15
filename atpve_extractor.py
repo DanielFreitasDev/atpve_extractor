@@ -10,18 +10,11 @@ import unicodedata
 import warnings
 from functools import lru_cache
 from pathlib import Path
+from time import perf_counter
 from typing import Any, Literal
 
 import pypdfium2 as pdfium
-import torch
-from PIL import Image
 from pydantic import BaseModel, ConfigDict, ValidationError
-from transformers import AutoModelForImageTextToText, AutoProcessor
-from transformers.utils import logging as hf_logging
-
-warnings.filterwarnings("ignore", message="The image processor of type .*")
-hf_logging.set_verbosity_error()
-hf_logging.disable_progress_bar()
 
 OCR_PROMPT = "Text Recognition:"
 
@@ -83,6 +76,20 @@ SCHEMA_TEMPLATE = {
 
 
 NON_DIGIT_RE = re.compile(r"\D+")
+DATE_RE = re.compile(r"\b\d{2}/\d{2}/\d{4}\b")
+CPF_CNPJ_RE = re.compile(r"\d{3}\.?\d{3}\.?\d{3}-?\d{2}|\d{14}")
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+MONEY_RE = re.compile(r"\d{1,3}(?:\.\d{3})*,\d{2}")
+CHASSI_RE = re.compile(r"\b[A-HJ-NPR-Z0-9]{17}\b")
+PDF_HYPHEN_VARIANTS = ("\u2010", "\u2011", "\u2012", "\u2013", "\u2014", "\u2015", "\u2212")
+TEXT_LAYER_MIN_CHARS = 80
+TEXT_LAYER_ROW_HEIGHT = 24.0
+TEXT_LAYER_MARGIN = 2.0
+
+
+torch = None
+AutoModelForImageTextToText = None
+AutoProcessor = None
 
 
 class DocumentoSchema(BaseModel):
@@ -172,7 +179,30 @@ def configure_logging(verbose: bool) -> None:
     LOGGER.setLevel(logging.DEBUG)
 
 
+def ensure_ocr_dependencies_loaded() -> None:
+    global torch
+    global AutoModelForImageTextToText
+    global AutoProcessor
+
+    if torch is None:
+        import torch as torch_module
+
+        torch = torch_module
+
+    if AutoModelForImageTextToText is None or AutoProcessor is None:
+        from transformers import AutoModelForImageTextToText as auto_model
+        from transformers import AutoProcessor as auto_processor
+        from transformers.utils import logging as hf_logging
+
+        warnings.filterwarnings("ignore", message="The image processor of type .*")
+        hf_logging.set_verbosity_error()
+        hf_logging.disable_progress_bar()
+        AutoModelForImageTextToText = auto_model
+        AutoProcessor = auto_processor
+
+
 def log_compute_environment(requested_device: str) -> None:
+    ensure_ocr_dependencies_loaded()
     cuda_available = torch.cuda.is_available()
     gpu_count = torch.cuda.device_count() if cuda_available else 0
     gpu_names = [torch.cuda.get_device_name(i) for i in range(gpu_count)] if cuda_available else []
@@ -397,6 +427,7 @@ def resolve_primary_device(model: AutoModelForImageTextToText) -> torch.device:
 
 
 def select_runtime(device: str) -> tuple[str, torch.dtype, str | None]:
+    ensure_ocr_dependencies_loaded()
     normalized_device = device.lower()
     if normalized_device not in {"auto", "cpu", "cuda"}:
         raise ValueError("--device deve ser um de: auto, cpu, cuda")
@@ -419,6 +450,7 @@ def select_runtime(device: str) -> tuple[str, torch.dtype, str | None]:
 
 @lru_cache(maxsize=2)
 def load_local_model(model_path: str, device: str) -> tuple[Any, Any]:
+    ensure_ocr_dependencies_loaded()
     runtime_device, torch_dtype, device_map = select_runtime(device)
     LOGGER.debug(
         "Carregando modelo local. model_path=%s runtime_device=%s torch_dtype=%s device_map=%s",
@@ -508,6 +540,534 @@ def render_pdf_to_images(
 
     LOGGER.debug("Renderizacao concluida com %s imagem(ns).", len(images))
     return images
+
+
+def normalize_pdf_text_layer_text(value: str | None) -> str | None:
+    text = coerce_to_string(value)
+    if text is None:
+        return None
+
+    for source in PDF_HYPHEN_VARIANTS:
+        text = text.replace(source, "-")
+
+    text = text.replace("\r", "\n").replace("\ufffd", " ")
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r" *\n *", "\n", text)
+    return text.strip() or None
+
+
+def list_nonempty_pdf_lines(value: str | None) -> list[str]:
+    text = normalize_pdf_text_layer_text(value)
+    if text is None:
+        return []
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
+def flatten_pdf_inline_text(value: str | None) -> str | None:
+    text = normalize_pdf_text_layer_text(value)
+    if text is None:
+        return None
+    flattened = text.replace("\n", "")
+    flattened = re.sub(r"\s+", " ", flattened).strip()
+    return flattened or None
+
+
+def find_pdf_text_bounds(
+    text_page: Any,
+    terms: str | tuple[str, ...],
+    *,
+    occurrence: int = 1,
+) -> tuple[float, float, float, float] | None:
+    search_terms = (terms,) if isinstance(terms, str) else terms
+
+    for term in search_terms:
+        searcher = text_page.search(term)
+        found_count = 0
+        try:
+            while True:
+                match = searcher.get_next()
+                if not match:
+                    break
+
+                found_count += 1
+                if found_count != occurrence:
+                    continue
+
+                start_index, char_count = match
+                rect_count = text_page.count_rects(start_index, char_count)
+                if rect_count <= 0:
+                    return None
+
+                rects = [text_page.get_rect(index) for index in range(rect_count)]
+                return (
+                    min(rect[0] for rect in rects),
+                    min(rect[1] for rect in rects),
+                    max(rect[2] for rect in rects),
+                    max(rect[3] for rect in rects),
+                )
+        finally:
+            searcher.close()
+
+    return None
+
+
+def extract_pdf_text_region(
+    text_page: Any,
+    *,
+    left: float,
+    bottom: float,
+    right: float,
+    top: float,
+) -> str | None:
+    if left >= right or bottom >= top:
+        return None
+
+    text = text_page.get_text_bounded(left=left, bottom=bottom, right=right, top=top)
+    return normalize_pdf_text_layer_text(text)
+
+
+def extract_text_between_rows(
+    text_page: Any,
+    *,
+    label_bounds: tuple[float, float, float, float],
+    lower_top: float,
+    left: float,
+    right: float,
+) -> str | None:
+    return extract_pdf_text_region(
+        text_page,
+        left=left,
+        bottom=lower_top + TEXT_LAYER_MARGIN,
+        right=right,
+        top=label_bounds[1] - TEXT_LAYER_MARGIN,
+    )
+
+
+def extract_text_below_label(
+    text_page: Any,
+    *,
+    label_bounds: tuple[float, float, float, float],
+    left: float,
+    right: float,
+    height: float = TEXT_LAYER_ROW_HEIGHT,
+) -> str | None:
+    return extract_pdf_text_region(
+        text_page,
+        left=left,
+        bottom=label_bounds[1] - height,
+        right=right,
+        top=label_bounds[1] - TEXT_LAYER_MARGIN,
+    )
+
+
+def extract_cpf_cnpj_and_email(value: str | None) -> tuple[str | None, str | None]:
+    text = flatten_pdf_inline_text(value)
+    if text is None:
+        return None, None
+
+    cpf_cnpj_match = CPF_CNPJ_RE.search(text)
+    email_match = EMAIL_RE.search(text)
+    return (
+        cpf_cnpj_match.group(0) if cpf_cnpj_match else None,
+        email_match.group(0) if email_match else None,
+    )
+
+
+def extract_chassi_from_text_layer(value: str | None) -> str | None:
+    text = collapse_spaces_upper(normalize_pdf_text_layer_text(value))
+    if text is None:
+        return None
+
+    match = CHASSI_RE.search(text)
+    if match:
+        return match.group(0)
+    return text
+
+
+def extract_local_venda_from_block(value: str | None) -> str | None:
+    ignored_labels = {
+        normalize_label("VALOR DECLARADO NA VENDA: R$"),
+        normalize_label("LOCAL"),
+        normalize_label("DATA DECLARADA DA VENDA"),
+    }
+
+    for line in reversed(list_nonempty_pdf_lines(value)):
+        normalized_line = normalize_label(line)
+        if normalized_line in ignored_labels:
+            continue
+        if DATE_RE.search(line) or MONEY_RE.search(line):
+            continue
+        if normalized_line.startswith("AUTORIZO ") or normalized_line.startswith("O REGISTRO "):
+            continue
+        return collapse_spaces(line)
+
+    return None
+
+
+def parse_atpve_from_text_layer_page(
+    page: Any,
+    text_page: Any,
+    *,
+    page_index: int,
+) -> dict[str, Any] | None:
+    page_width = page.get_bbox()[2]
+
+    label_bounds = {
+        "renavam": find_pdf_text_bounds(text_page, "CÓDIGO RENAVAM"),
+        "placa": find_pdf_text_bounds(text_page, "PLACA"),
+        "ano_fabricacao": find_pdf_text_bounds(text_page, "ANO FABRICAÇÃO"),
+        "ano_modelo": find_pdf_text_bounds(text_page, "ANO MODELO"),
+        "marca_modelo_versao": find_pdf_text_bounds(text_page, "MARCA / MODELO / VERSÃO"),
+        "categoria": find_pdf_text_bounds(text_page, "CAT"),
+        "cor_predominante": find_pdf_text_bounds(text_page, "COR PREDOMINANTE"),
+        "chassi": find_pdf_text_bounds(text_page, "CHASSI"),
+        "numero_crv": find_pdf_text_bounds(text_page, "NÚMERO CRV"),
+        "codigo_seguranca_crv": find_pdf_text_bounds(text_page, "CÓDIGO DE SEGURANÇA CRV"),
+        "numero_atpve": find_pdf_text_bounds(text_page, "NÚMERO ATPVe"),
+        "data_emissao_crv": find_pdf_text_bounds(text_page, "DATA EMISSÃO DO CRV"),
+        "hodometro": find_pdf_text_bounds(text_page, "HODÔMETRO"),
+        "seller_name": find_pdf_text_bounds(text_page, "NOME", occurrence=1),
+        "seller_cpf_cnpj": find_pdf_text_bounds(text_page, "CPF/CNPJ", occurrence=1),
+        "seller_email": find_pdf_text_bounds(text_page, ("E‐MAIL", "E-MAIL"), occurrence=1),
+        "seller_municipio": find_pdf_text_bounds(
+            text_page,
+            "MUNICÍPIO DE DOMICÍLIO OU RESIDÊNCIA",
+            occurrence=1,
+        ),
+        "buyer_header": find_pdf_text_bounds(text_page, "IDENTIFICAÇÃO DO COMPRADOR"),
+        "buyer_name": find_pdf_text_bounds(text_page, "NOME", occurrence=2),
+        "buyer_cpf_cnpj": find_pdf_text_bounds(text_page, "CPF/CNPJ", occurrence=2),
+        "buyer_email": find_pdf_text_bounds(text_page, ("E‐MAIL", "E-MAIL"), occurrence=2),
+        "buyer_municipio": find_pdf_text_bounds(
+            text_page,
+            "MUNICÍPIO DE DOMICÍLIO OU RESIDÊNCIA",
+            occurrence=2,
+        ),
+        "buyer_endereco": find_pdf_text_bounds(text_page, "ENDEREÇO DE DOMICÍLIO OU RESIDÊNCIA"),
+        "buyer_assinatura": find_pdf_text_bounds(text_page, "ASSINATURA DO COMPRADOR"),
+        "valor_venda": find_pdf_text_bounds(text_page, "Valor declarado na venda: R$"),
+        "local_venda": find_pdf_text_bounds(text_page, "LOCAL"),
+        "data_venda": find_pdf_text_bounds(text_page, "DATA DECLARADA DA VENDA"),
+    }
+    missing_labels = [name for name, bounds in label_bounds.items() if bounds is None]
+    if missing_labels:
+        LOGGER.debug(
+            "Pagina %s nao possui todos os rotulos esperados na camada de texto. missing=%s",
+            page_index,
+            missing_labels,
+        )
+        return None
+
+    seller_identity_top = min(
+        label_bounds["seller_cpf_cnpj"][1],
+        label_bounds["seller_email"][1],
+    )
+    buyer_identity_top = min(
+        label_bounds["buyer_cpf_cnpj"][1],
+        label_bounds["buyer_email"][1],
+    )
+
+    payload = build_empty_payload()
+
+    payload["documento"]["numero_atpve"] = digits_only(
+        extract_text_between_rows(
+            text_page,
+            label_bounds=label_bounds["numero_atpve"],
+            lower_top=label_bounds["hodometro"][3],
+            left=label_bounds["numero_atpve"][0] - TEXT_LAYER_MARGIN,
+            right=label_bounds["data_emissao_crv"][0] - TEXT_LAYER_MARGIN,
+        )
+    )
+    payload["documento"]["numero_crv"] = digits_only(
+        extract_text_between_rows(
+            text_page,
+            label_bounds=label_bounds["numero_crv"],
+            lower_top=label_bounds["numero_atpve"][3],
+            left=label_bounds["numero_crv"][0] - TEXT_LAYER_MARGIN,
+            right=label_bounds["codigo_seguranca_crv"][0] - TEXT_LAYER_MARGIN,
+        )
+    )
+    payload["documento"]["codigo_seguranca_crv"] = digits_only(
+        extract_text_between_rows(
+            text_page,
+            label_bounds=label_bounds["codigo_seguranca_crv"],
+            lower_top=label_bounds["data_emissao_crv"][3],
+            left=label_bounds["codigo_seguranca_crv"][0] - TEXT_LAYER_MARGIN,
+            right=page_width * 0.55,
+        )
+    )
+    payload["documento"]["data_emissao_crv"] = (
+        DATE_RE.search(
+            extract_text_between_rows(
+                text_page,
+                label_bounds=label_bounds["data_emissao_crv"],
+                lower_top=label_bounds["hodometro"][3],
+                left=label_bounds["data_emissao_crv"][0] - TEXT_LAYER_MARGIN,
+                right=page_width * 0.45,
+            )
+            or ""
+        )
+        or None
+    )
+    if payload["documento"]["data_emissao_crv"] is not None:
+        payload["documento"]["data_emissao_crv"] = payload["documento"]["data_emissao_crv"].group(0)
+
+    payload["dados_veiculo"]["placa"] = collapse_spaces(
+        extract_text_between_rows(
+            text_page,
+            label_bounds=label_bounds["placa"],
+            lower_top=max(label_bounds["ano_fabricacao"][3], label_bounds["ano_modelo"][3]),
+            left=label_bounds["placa"][0] - TEXT_LAYER_MARGIN,
+            right=label_bounds["ano_modelo"][2] + 20.0,
+        )
+    )
+    payload["dados_veiculo"]["renavam"] = digits_only(
+        extract_text_between_rows(
+            text_page,
+            label_bounds=label_bounds["renavam"],
+            lower_top=label_bounds["placa"][3],
+            left=label_bounds["renavam"][0] - TEXT_LAYER_MARGIN,
+            right=label_bounds["ano_modelo"][2] + 20.0,
+        )
+    )
+    payload["dados_veiculo"]["chassi"] = extract_chassi_from_text_layer(
+        extract_text_between_rows(
+            text_page,
+            label_bounds=label_bounds["chassi"],
+            lower_top=label_bounds["codigo_seguranca_crv"][3],
+            left=label_bounds["chassi"][0] - TEXT_LAYER_MARGIN,
+            right=page_width * 0.55,
+        )
+    )
+    payload["dados_veiculo"]["marca_modelo_versao"] = collapse_spaces(
+        extract_text_between_rows(
+            text_page,
+            label_bounds=label_bounds["marca_modelo_versao"],
+            lower_top=label_bounds["categoria"][3],
+            left=label_bounds["marca_modelo_versao"][0] - TEXT_LAYER_MARGIN,
+            right=page_width * 0.45,
+        )
+    )
+    payload["dados_veiculo"]["cor_predominante"] = collapse_spaces(
+        extract_text_between_rows(
+            text_page,
+            label_bounds=label_bounds["cor_predominante"],
+            lower_top=label_bounds["numero_crv"][3],
+            left=label_bounds["cor_predominante"][0] - TEXT_LAYER_MARGIN,
+            right=label_bounds["chassi"][0] - TEXT_LAYER_MARGIN,
+        )
+    )
+    payload["dados_veiculo"]["categoria"] = collapse_spaces(
+        extract_text_between_rows(
+            text_page,
+            label_bounds=label_bounds["categoria"],
+            lower_top=label_bounds["cor_predominante"][3],
+            left=label_bounds["categoria"][0] - TEXT_LAYER_MARGIN,
+            right=page_width * 0.2,
+        )
+    )
+    payload["dados_veiculo"]["ano_fabricacao"] = digits_only(
+        extract_text_between_rows(
+            text_page,
+            label_bounds=label_bounds["ano_fabricacao"],
+            lower_top=label_bounds["marca_modelo_versao"][3],
+            left=label_bounds["ano_fabricacao"][0] - TEXT_LAYER_MARGIN,
+            right=label_bounds["ano_modelo"][0] - TEXT_LAYER_MARGIN,
+        )
+    )
+    payload["dados_veiculo"]["ano_modelo"] = digits_only(
+        extract_text_between_rows(
+            text_page,
+            label_bounds=label_bounds["ano_modelo"],
+            lower_top=label_bounds["marca_modelo_versao"][3],
+            left=label_bounds["ano_modelo"][0] - TEXT_LAYER_MARGIN,
+            right=page_width * 0.33,
+        )
+    )
+    payload["dados_veiculo"]["hodometro"] = digits_only(
+        extract_text_between_rows(
+            text_page,
+            label_bounds=label_bounds["hodometro"],
+            lower_top=label_bounds["buyer_header"][3],
+            left=label_bounds["hodometro"][0] - TEXT_LAYER_MARGIN,
+            right=page_width * 0.2,
+        )
+    )
+
+    seller_name = collapse_spaces(
+        extract_text_between_rows(
+            text_page,
+            label_bounds=label_bounds["seller_name"],
+            lower_top=max(label_bounds["seller_cpf_cnpj"][3], label_bounds["seller_email"][3]),
+            left=label_bounds["seller_name"][0] - TEXT_LAYER_MARGIN,
+            right=page_width,
+        )
+    )
+    seller_cpf_cnpj, seller_email = extract_cpf_cnpj_and_email(
+        extract_pdf_text_region(
+            text_page,
+            left=label_bounds["seller_cpf_cnpj"][0] - TEXT_LAYER_MARGIN,
+            bottom=label_bounds["seller_municipio"][3] + TEXT_LAYER_MARGIN,
+            right=page_width,
+            top=seller_identity_top - TEXT_LAYER_MARGIN,
+        )
+    )
+    seller_municipio, seller_uf = split_municipio_uf(
+        extract_text_below_label(
+            text_page,
+            label_bounds=label_bounds["seller_municipio"],
+            left=label_bounds["seller_municipio"][0] - TEXT_LAYER_MARGIN,
+            right=page_width,
+        ),
+        None,
+    )
+    payload["dados_vendedor"] = {
+        "tipo_pessoa": None,
+        "cpf_cnpj": seller_cpf_cnpj,
+        "nome": seller_name,
+        "email": seller_email,
+        "municipio": seller_municipio,
+        "uf": seller_uf,
+    }
+
+    buyer_name = collapse_spaces(
+        extract_text_between_rows(
+            text_page,
+            label_bounds=label_bounds["buyer_name"],
+            lower_top=max(label_bounds["buyer_cpf_cnpj"][3], label_bounds["buyer_email"][3]),
+            left=label_bounds["buyer_name"][0] - TEXT_LAYER_MARGIN,
+            right=page_width,
+        )
+    )
+    buyer_cpf_cnpj, buyer_email = extract_cpf_cnpj_and_email(
+        extract_pdf_text_region(
+            text_page,
+            left=label_bounds["buyer_cpf_cnpj"][0] - TEXT_LAYER_MARGIN,
+            bottom=label_bounds["buyer_municipio"][3] + TEXT_LAYER_MARGIN,
+            right=page_width,
+            top=buyer_identity_top - TEXT_LAYER_MARGIN,
+        )
+    )
+    buyer_municipio, buyer_uf = split_municipio_uf(
+        extract_text_below_label(
+            text_page,
+            label_bounds=label_bounds["buyer_municipio"],
+            left=label_bounds["buyer_municipio"][0] - TEXT_LAYER_MARGIN,
+            right=page_width,
+        ),
+        None,
+    )
+    buyer_endereco, buyer_cep = split_address_and_cep(
+        collapse_spaces(
+            extract_pdf_text_region(
+                text_page,
+                left=label_bounds["buyer_endereco"][0] - TEXT_LAYER_MARGIN,
+                bottom=label_bounds["buyer_assinatura"][3] + TEXT_LAYER_MARGIN,
+                right=page_width,
+                top=label_bounds["buyer_endereco"][1] - TEXT_LAYER_MARGIN,
+            )
+        )
+    )
+    payload["dados_comprador"] = {
+        "tipo_pessoa": None,
+        "cpf_cnpj": buyer_cpf_cnpj,
+        "nome": buyer_name,
+        "email": buyer_email,
+        "municipio": buyer_municipio,
+        "uf": buyer_uf,
+        "endereco": buyer_endereco,
+        "cep": buyer_cep,
+    }
+
+    sale_block = extract_pdf_text_region(
+        text_page,
+        left=label_bounds["valor_venda"][0] - TEXT_LAYER_MARGIN,
+        bottom=label_bounds["data_venda"][1] - 28.0,
+        right=page_width,
+        top=label_bounds["valor_venda"][3] + TEXT_LAYER_MARGIN,
+    )
+    sale_value_match = MONEY_RE.search(sale_block or "")
+    sale_date_matches = DATE_RE.findall(sale_block or "")
+    payload["dados_venda"] = {
+        "valor_declarado_venda": sale_value_match.group(0) if sale_value_match else None,
+        "local_venda": extract_local_venda_from_block(sale_block),
+        "data_declarada_venda": sale_date_matches[-1] if sale_date_matches else None,
+    }
+
+    LOGGER.debug(
+        "Payload extraido da camada de texto da pagina %s antes da normalizacao:\n%s",
+        page_index,
+        json.dumps(payload, ensure_ascii=False, indent=2),
+    )
+    return payload
+
+
+def try_extract_atpve_from_pdf_text_layer(pdf_path: Path) -> dict[str, Any] | None:
+    LOGGER.debug("Tentando extracao rapida via camada de texto do PDF.")
+    document = pdfium.PdfDocument(str(pdf_path))
+
+    try:
+        total_pages = len(document)
+        LOGGER.debug("PDF aberto para camada de texto com %s pagina(s).", total_pages)
+
+        for page_number in range(total_pages):
+            page = document[page_number]
+            text_page = page.get_textpage()
+
+            try:
+                char_count = text_page.count_chars()
+                LOGGER.debug(
+                    "Pagina %s possui %s caractere(s) disponiveis na camada de texto.",
+                    page_number + 1,
+                    char_count,
+                )
+                if char_count < TEXT_LAYER_MIN_CHARS:
+                    continue
+
+                payload = parse_atpve_from_text_layer_page(
+                    page,
+                    text_page,
+                    page_index=page_number + 1,
+                )
+                if payload is None:
+                    continue
+
+                normalized_payload = normalize_payload(payload)
+                LOGGER.debug(
+                    "Payload da camada de texto normalizado:\n%s",
+                    json.dumps(normalized_payload, ensure_ascii=False, indent=2),
+                )
+                validated_payload = validate_payload(normalized_payload)
+                LOGGER.debug(
+                    "Payload da camada de texto validado:\n%s",
+                    json.dumps(validated_payload, ensure_ascii=False, indent=2),
+                )
+
+                if validated_payload["success"] == "TRUE":
+                    LOGGER.debug(
+                        "Extracao via camada de texto concluida com sucesso na pagina %s.",
+                        page_number + 1,
+                    )
+                    return validated_payload
+
+                LOGGER.debug(
+                    "Camada de texto da pagina %s nao trouxe dados relevantes suficientes.",
+                    page_number + 1,
+                )
+            except (ValidationError, ValueError, RuntimeError) as exc:
+                LOGGER.debug(
+                    "Falha ao extrair pela camada de texto na pagina %s: %s",
+                    page_number + 1,
+                    exc,
+                )
+            finally:
+                text_page.close()
+                page.close()
+    finally:
+        document.close()
+
+    LOGGER.debug("Camada de texto indisponivel ou insuficiente; seguindo para OCR.")
+    return None
 
 
 def build_prompt_for_attempt(attempt: int, previous_error: str | None) -> str:
@@ -709,7 +1269,7 @@ def split_municipio_uf(municipio: str | None, uf: str | None) -> tuple[str | Non
     uf = collapse_spaces(uf)
 
     if municipio and uf is None:
-        match = re.match(r"^(.*?)[,\\-/ ]+([A-Za-z]{2})$", municipio)
+        match = re.match(r"^(.*?)[,\-/ ]+([A-Za-z]{2})$", municipio)
         if match:
             municipio = collapse_spaces(match.group(1))
             uf = match.group(2)
@@ -756,12 +1316,20 @@ def extract_person_data(
         stop_labels=stop_labels,
     )
     endereco, cep = split_address_and_cep(endereco_raw)
+    email_raw = extract_block_after_label(
+        lines,
+        normalized_lines,
+        "E-MAIL",
+        start=start,
+        end=end,
+        stop_labels=stop_labels,
+    )
 
     return {
         "tipo_pessoa": None,
         "cpf_cnpj": find_next_value(lines, normalized_lines, "CPF/CNPJ", start=start, end=end),
         "nome": find_next_value(lines, normalized_lines, "NOME", start=start, end=end),
-        "email": find_next_value(lines, normalized_lines, "E-MAIL", start=start, end=end),
+        "email": email_raw,
         "municipio": municipio,
         "uf": uf,
         "endereco": endereco,
@@ -891,6 +1459,10 @@ def extract_atpve_from_pdf(
         max_new_tokens,
         device,
     )
+    text_layer_payload = try_extract_atpve_from_pdf_text_layer(pdf_path)
+    if text_layer_payload is not None:
+        return text_layer_payload
+
     log_compute_environment(device)
     images = render_pdf_to_images(pdf_path, dpi=dpi)
 
@@ -994,25 +1566,44 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--verbose",
         action="store_true",
-        help="Mostra logs detalhados em stderr sem alterar o JSON de stdout.",
+        help="Mostra logs detalhados em stderr sem alterar o JSON de stdout, incluindo o tempo total ate o JSON final.",
     )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    result = extract_atpve_from_pdf(
-        args.pdf_atpv,
-        model_path=args.model_path,
-        max_attempts=args.max_attempts,
-        dpi=args.dpi,
-        max_new_tokens=args.max_new_tokens,
-        device=args.device,
-        verbose=args.verbose,
-    )
-    json.dump(result, sys.stdout, ensure_ascii=False, indent=2)
-    sys.stdout.write("\n")
-    return 0
+    start_time = perf_counter()
+    json_generated = False
+
+    try:
+        result = extract_atpve_from_pdf(
+            args.pdf_atpv,
+            model_path=args.model_path,
+            max_attempts=args.max_attempts,
+            dpi=args.dpi,
+            max_new_tokens=args.max_new_tokens,
+            device=args.device,
+            verbose=args.verbose,
+        )
+        json.dump(result, sys.stdout, ensure_ascii=False, indent=2)
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+        json_generated = True
+        return 0
+    finally:
+        if args.verbose:
+            elapsed_seconds = perf_counter() - start_time
+            if json_generated:
+                LOGGER.debug(
+                    "Tempo total ate concluir a tarefa e gerar o JSON final: %.2f segundos",
+                    elapsed_seconds,
+                )
+            else:
+                LOGGER.debug(
+                    "Tempo total de execucao ate a falha antes do JSON final: %.2f segundos",
+                    elapsed_seconds,
+                )
 
 
 if __name__ == "__main__":
