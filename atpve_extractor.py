@@ -15,6 +15,7 @@ from typing import Any, Literal
 
 import pypdfium2 as pdfium
 from pydantic import BaseModel, ConfigDict, ValidationError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 OCR_PROMPT = "Text Recognition:"
 
@@ -85,6 +86,8 @@ PDF_HYPHEN_VARIANTS = ("\u2010", "\u2011", "\u2012", "\u2013", "\u2014", "\u2015
 TEXT_LAYER_MIN_CHARS = 80
 TEXT_LAYER_ROW_HEIGHT = 24.0
 TEXT_LAYER_MARGIN = 2.0
+SUPPORTED_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff")
+MAX_OCR_IMAGE_SIDE = 3500
 
 
 torch = None
@@ -475,11 +478,44 @@ def load_local_model(model_path: str, device: str) -> tuple[Any, Any]:
     return processor, model
 
 
+def is_pdf_file(file_path: Path) -> bool:
+    return file_path.suffix.lower() == ".pdf"
+
+
+def resize_image_if_needed(
+    image: Image.Image,
+    *,
+    max_width_or_height: int,
+) -> Image.Image:
+    width, height = image.size
+    longest_side = max(width, height)
+    if longest_side <= max_width_or_height:
+        return image
+
+    scale = max_width_or_height / longest_side
+    resized = image.resize(
+        (
+            max(1, int(round(width * scale))),
+            max(1, int(round(height * scale))),
+        ),
+        Image.Resampling.LANCZOS,
+    )
+    LOGGER.debug(
+        "Imagem redimensionada. original_size=%sx%s resized_size=%sx%s scale=%.4f",
+        width,
+        height,
+        resized.size[0],
+        resized.size[1],
+        scale,
+    )
+    return resized
+
+
 def render_pdf_to_images(
     pdf_path: Path,
     *,
     dpi: int = 200,
-    max_width_or_height: int = 3500,
+    max_width_or_height: int = MAX_OCR_IMAGE_SIDE,
 ) -> list[Image.Image]:
     LOGGER.debug(
         "Renderizando PDF em imagens. pdf_path=%s dpi=%s max_width_or_height=%s",
@@ -488,8 +524,8 @@ def render_pdf_to_images(
         max_width_or_height,
     )
     if not pdf_path.exists():
-        raise FileNotFoundError(f"PDF nao encontrado: {pdf_path}")
-    if pdf_path.suffix.lower() != ".pdf":
+        raise FileNotFoundError(f"Arquivo nao encontrado: {pdf_path}")
+    if not is_pdf_file(pdf_path):
         raise ValueError(f"O arquivo precisa ser PDF: {pdf_path}")
 
     document = pdfium.PdfDocument(str(pdf_path))
@@ -540,6 +576,60 @@ def render_pdf_to_images(
 
     LOGGER.debug("Renderizacao concluida com %s imagem(ns).", len(images))
     return images
+
+
+def load_image_to_ocr_input(
+    image_path: Path,
+    *,
+    max_width_or_height: int = MAX_OCR_IMAGE_SIDE,
+) -> list[Image.Image]:
+    LOGGER.debug(
+        "Carregando imagem de entrada. image_path=%s max_width_or_height=%s",
+        image_path,
+        max_width_or_height,
+    )
+    if not image_path.exists():
+        raise FileNotFoundError(f"Arquivo nao encontrado: {image_path}")
+
+    try:
+        with Image.open(image_path) as image:
+            rgb_image = ImageOps.exif_transpose(image).convert("RGB")
+    except UnidentifiedImageError as exc:
+        supported = ", ".join(SUPPORTED_IMAGE_EXTENSIONS)
+        raise ValueError(
+            f"O arquivo precisa ser PDF ou imagem suportada ({supported}): {image_path}"
+        ) from exc
+    except OSError as exc:
+        raise ValueError(f"Nao foi possivel abrir a imagem de entrada: {image_path}") from exc
+
+    rgb_image = resize_image_if_needed(
+        rgb_image,
+        max_width_or_height=max_width_or_height,
+    )
+    LOGGER.debug(
+        "Imagem carregada para OCR. image_size=%sx%s",
+        rgb_image.size[0],
+        rgb_image.size[1],
+    )
+    return [rgb_image]
+
+
+def load_atpve_input_to_images(
+    atpve_path: Path,
+    *,
+    dpi: int = 200,
+    max_width_or_height: int = MAX_OCR_IMAGE_SIDE,
+) -> list[Image.Image]:
+    if is_pdf_file(atpve_path):
+        return render_pdf_to_images(
+            atpve_path,
+            dpi=dpi,
+            max_width_or_height=max_width_or_height,
+        )
+    return load_image_to_ocr_input(
+        atpve_path,
+        max_width_or_height=max_width_or_height,
+    )
 
 
 def normalize_pdf_text_layer_text(value: str | None) -> str | None:
@@ -1430,8 +1520,8 @@ def parse_atpve_from_ocr_text(text: str) -> dict[str, Any]:
     return payload
 
 
-def extract_atpve_from_pdf(
-    pdf_path: str | Path,
+def extract_atpve(
+    atpve_path: str | Path,
     *,
     model_path: str | Path | None = None,
     max_attempts: int = 3,
@@ -1444,27 +1534,31 @@ def extract_atpve_from_pdf(
     if max_attempts < 1:
         raise ValueError("max_attempts precisa ser maior ou igual a 1.")
 
-    pdf_path = Path(pdf_path).expanduser().resolve()
+    atpve_path = Path(atpve_path).expanduser().resolve()
     model_path = (
         Path(model_path).expanduser().resolve()
         if model_path
         else Path(__file__).resolve().parent
     )
     LOGGER.debug(
-        "Iniciando extracao. pdf_path=%s model_path=%s max_attempts=%s dpi=%s max_new_tokens=%s device=%s",
-        pdf_path,
+        "Iniciando extracao. atpve_path=%s model_path=%s max_attempts=%s dpi=%s max_new_tokens=%s device=%s",
+        atpve_path,
         model_path,
         max_attempts,
         dpi,
         max_new_tokens,
         device,
     )
-    text_layer_payload = try_extract_atpve_from_pdf_text_layer(pdf_path)
-    if text_layer_payload is not None:
-        return text_layer_payload
+    if not atpve_path.exists():
+        raise FileNotFoundError(f"Arquivo nao encontrado: {atpve_path}")
+
+    if is_pdf_file(atpve_path):
+        text_layer_payload = try_extract_atpve_from_pdf_text_layer(atpve_path)
+        if text_layer_payload is not None:
+            return text_layer_payload
 
     log_compute_environment(device)
-    images = render_pdf_to_images(pdf_path, dpi=dpi)
+    images = load_atpve_input_to_images(atpve_path, dpi=dpi)
 
     last_error: str | None = None
     last_response: str | None = None
@@ -1525,14 +1619,38 @@ def extract_atpve_from_pdf(
     )
 
 
+def extract_atpve_from_pdf(
+    pdf_path: str | Path,
+    *,
+    model_path: str | Path | None = None,
+    max_attempts: int = 3,
+    dpi: int = 200,
+    max_new_tokens: int = 2048,
+    device: str = "auto",
+    verbose: bool = False,
+) -> dict[str, Any]:
+    return extract_atpve(
+        pdf_path,
+        model_path=model_path,
+        max_attempts=max_attempts,
+        dpi=dpi,
+        max_new_tokens=max_new_tokens,
+        device=device,
+        verbose=verbose,
+    )
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Extrai dados de um PDF ATPVe/CRV usando o modelo local GLM-OCR."
+        description="Extrai dados de um arquivo ATPVe/CRV (PDF ou imagem) usando o modelo local GLM-OCR."
     )
     parser.add_argument(
-        "--pdf_atpv",
+        "--atpve",
         required=True,
-        help=r'Caminho do PDF ATPV, por exemplo: "C:\Users\daniel\Downloads\ATPVE.pdf"',
+        help=(
+            r'Caminho do arquivo ATPVe/CRV (PDF ou imagem), por exemplo: '
+            r'"C:\Users\daniel\Downloads\ATPVE.pdf" ou "C:\Users\daniel\Downloads\ATPVE.jpg"'
+        ),
     )
     parser.add_argument(
         "--model-path",
@@ -1549,7 +1667,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--dpi",
         type=int,
         default=200,
-        help="DPI usado para renderizar o PDF em imagem. Padrao: 200.",
+        help="DPI usado para renderizar PDFs em imagem. Ignorado para imagens de entrada. Padrao: 200.",
     )
     parser.add_argument(
         "--max-new-tokens",
@@ -1577,8 +1695,8 @@ def main(argv: list[str] | None = None) -> int:
     json_generated = False
 
     try:
-        result = extract_atpve_from_pdf(
-            args.pdf_atpv,
+        result = extract_atpve(
+            args.atpve,
             model_path=args.model_path,
             max_attempts=args.max_attempts,
             dpi=args.dpi,
